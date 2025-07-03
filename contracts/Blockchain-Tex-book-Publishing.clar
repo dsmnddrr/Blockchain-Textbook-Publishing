@@ -6,6 +6,8 @@
 (define-constant err-invalid-price (err u104))
 (define-constant err-insufficient-payment (err u105))
 (define-constant err-transfer-failed (err u106))
+(define-constant err-wishlist-exists (err u107))
+(define-constant err-wishlist-not-found (err u108))
 
 (define-data-var next-textbook-id uint u1)
 (define-data-var platform-fee-percentage uint u5)
@@ -313,4 +315,106 @@
 
 (define-read-only (get-next-textbook-id)
   (var-get next-textbook-id)
+)
+
+(define-map user-wishlist
+  { user: principal, textbook-id: uint }
+  {
+    added-at: uint,
+    is-active: bool
+  }
+)
+
+(define-map wishlist-stats
+  { textbook-id: uint }
+  {
+    total-wishlist-adds: uint,
+    active-wishlist-count: uint
+  }
+)
+
+(define-public (add-to-wishlist (textbook-id uint))
+  (let
+    (
+      (textbook (unwrap! (map-get? textbooks { textbook-id: textbook-id }) err-not-found))
+      (existing-wishlist (map-get? user-wishlist { user: tx-sender, textbook-id: textbook-id }))
+    )
+    (asserts! (get is-active textbook) err-not-found)
+    (asserts! (is-none (map-get? user-purchases { user: tx-sender, textbook-id: textbook-id })) err-already-exists)
+    
+    (match existing-wishlist
+      wishlist-entry (begin
+        (asserts! (not (get is-active wishlist-entry)) err-wishlist-exists)
+        (map-set user-wishlist
+          { user: tx-sender, textbook-id: textbook-id }
+          { added-at: stacks-block-height, is-active: true }
+        )
+      )
+      (map-set user-wishlist
+        { user: tx-sender, textbook-id: textbook-id }
+        { added-at: stacks-block-height, is-active: true }
+      )
+    )
+    
+    (let
+      (
+        (current-stats (default-to
+          { total-wishlist-adds: u0, active-wishlist-count: u0 }
+          (map-get? wishlist-stats { textbook-id: textbook-id })
+        ))
+      )
+      (map-set wishlist-stats
+        { textbook-id: textbook-id }
+        {
+          total-wishlist-adds: (+ (get total-wishlist-adds current-stats) u1),
+          active-wishlist-count: (+ (get active-wishlist-count current-stats) u1)
+        }
+      )
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (remove-from-wishlist (textbook-id uint))
+  (let
+    (
+      (wishlist-entry (unwrap! (map-get? user-wishlist { user: tx-sender, textbook-id: textbook-id }) err-wishlist-not-found))
+    )
+    (asserts! (get is-active wishlist-entry) err-wishlist-not-found)
+    
+    (map-set user-wishlist
+      { user: tx-sender, textbook-id: textbook-id }
+      (merge wishlist-entry { is-active: false })
+    )
+    
+    (let
+      (
+        (current-stats (unwrap! (map-get? wishlist-stats { textbook-id: textbook-id }) err-not-found))
+      )
+      (map-set wishlist-stats
+        { textbook-id: textbook-id }
+        (merge current-stats {
+          active-wishlist-count: (- (get active-wishlist-count current-stats) u1)
+        })
+      )
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-wishlist-entry (user principal) (textbook-id uint))
+  (map-get? user-wishlist { user: user, textbook-id: textbook-id })
+)
+
+(define-read-only (get-wishlist-stats (textbook-id uint))
+  (map-get? wishlist-stats { textbook-id: textbook-id })
+)
+
+(define-read-only (is-in-wishlist (user principal) (textbook-id uint))
+  (match (map-get? user-wishlist { user: user, textbook-id: textbook-id })
+    wishlist-entry (get is-active wishlist-entry)
+    false
+  )
 )
