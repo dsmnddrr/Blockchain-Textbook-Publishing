@@ -418,3 +418,137 @@
     false
   )
 )
+
+(define-constant err-bundle-exists (err u109))
+(define-constant err-bundle-not-found (err u110))
+(define-constant err-invalid-discount (err u111))
+(define-constant err-book-already-in-bundle (err u112))
+
+(define-data-var next-bundle-id uint u1)
+
+(define-map textbook-bundles
+  { bundle-id: uint }
+  {
+    title: (string-ascii 100),
+    description: (string-ascii 300),
+    creator: principal,
+    discount-percentage: uint,
+    total-books: uint,
+    created-at: uint,
+    total-purchases: uint,
+    is-active: bool
+  }
+)
+
+(define-map bundle-books
+  { bundle-id: uint, textbook-id: uint }
+  { added-at: uint }
+)
+
+(define-map bundle-purchases
+  { user: principal, bundle-id: uint }
+  {
+    purchased-at: uint,
+    total-paid: uint,
+    books-count: uint
+  }
+)
+
+(define-public (create-bundle (title (string-ascii 100)) (description (string-ascii 300)) (discount-percentage uint) (textbook-ids (list 10 uint)))
+  (let
+    (
+      (bundle-id (var-get next-bundle-id))
+      (books-count (len textbook-ids))
+    )
+    (asserts! (> (len title) u0) err-not-found)
+    (asserts! (>= books-count u2) err-not-found)
+    (asserts! (and (>= discount-percentage u5) (<= discount-percentage u50)) err-invalid-discount)
+    
+    (map-set textbook-bundles
+      { bundle-id: bundle-id }
+      {
+        title: title,
+        description: description,
+        creator: tx-sender,
+        discount-percentage: discount-percentage,
+        total-books: books-count,
+        created-at: stacks-block-height,
+        total-purchases: u0,
+        is-active: true
+      }
+    )
+    
+    (try! (validate-books textbook-ids))
+    (fold add-book-to-bundle textbook-ids bundle-id)
+    (var-set next-bundle-id (+ bundle-id u1))
+    (ok bundle-id)
+  )
+)
+
+(define-private (validate-books (textbook-ids (list 10 uint)))
+  (fold check-book-ownership textbook-ids (ok true))
+)
+
+(define-private (check-book-ownership (textbook-id uint) (prev-result (response bool uint)))
+  (match prev-result
+    success
+      (let
+        (
+          (textbook (unwrap! (map-get? textbooks { textbook-id: textbook-id }) err-not-found))
+        )
+        (asserts! (is-eq tx-sender (get author textbook)) err-unauthorized)
+        (asserts! (not (get is-free textbook)) err-invalid-price)
+        (ok true)
+      )
+    error-code (err error-code)
+  )
+)
+
+(define-private (add-book-to-bundle (textbook-id uint) (bundle-id uint))
+  (begin
+    (map-set bundle-books
+      { bundle-id: bundle-id, textbook-id: textbook-id }
+      { added-at: stacks-block-height }
+    )
+    bundle-id
+  )
+)
+
+(define-public (purchase-bundle (bundle-id uint))
+  (let
+    (
+      (bundle (unwrap! (map-get? textbook-bundles { bundle-id: bundle-id }) err-bundle-not-found))
+      (bundle-price (calculate-bundle-price bundle-id))
+    )
+    (asserts! (get is-active bundle) err-bundle-not-found)
+    (asserts! (is-none (map-get? bundle-purchases { user: tx-sender, bundle-id: bundle-id })) err-already-exists)
+    
+    (try! (stx-transfer? bundle-price tx-sender contract-owner))
+    
+    (map-set bundle-purchases
+      { user: tx-sender, bundle-id: bundle-id }
+      {
+        purchased-at: stacks-block-height,
+        total-paid: bundle-price,
+        books-count: (get total-books bundle)
+      }
+    )
+    
+    (map-set textbook-bundles
+      { bundle-id: bundle-id }
+      (merge bundle { total-purchases: (+ (get total-purchases bundle) u1) })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (calculate-bundle-price (bundle-id uint))
+  (let
+    (
+      (bundle (unwrap-panic (map-get? textbook-bundles { bundle-id: bundle-id })))
+      (discount (get discount-percentage bundle))
+    )
+    u0
+  )
+)
