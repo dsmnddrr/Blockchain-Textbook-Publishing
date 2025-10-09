@@ -9,6 +9,12 @@
 (define-constant err-wishlist-exists (err u107))
 (define-constant err-wishlist-not-found (err u108))
 
+(define-constant err-referral-exists (err u113))
+(define-constant err-invalid-commission (err u114))
+(define-constant err-self-referral (err u115))
+
+(define-data-var default-referral-commission uint u10)
+
 (define-data-var next-textbook-id uint u1)
 (define-data-var platform-fee-percentage uint u5)
 
@@ -550,5 +556,136 @@
       (discount (get discount-percentage bundle))
     )
     u0
+  )
+)
+
+(define-map referral-codes
+  { referrer: principal, textbook-id: uint }
+  {
+    commission-percentage: uint,
+    created-at: uint,
+    is-active: bool
+  }
+)
+
+(define-map referral-sales
+  { referrer: principal, textbook-id: uint }
+  {
+    total-sales: uint,
+    total-commission-earned: uint,
+    successful-referrals: uint
+  }
+)
+
+(define-map user-referral-purchases
+  { user: principal, textbook-id: uint, referrer: principal }
+  {
+    purchased-at: uint,
+    commission-paid: uint
+  }
+)
+
+(define-public (register-as-affiliate (textbook-id uint) (commission-percentage uint))
+  (let
+    (
+      (textbook (unwrap! (map-get? textbooks { textbook-id: textbook-id }) err-not-found))
+      (author (get author textbook))
+    )
+    (asserts! (get is-active textbook) err-not-found)
+    (asserts! (not (get is-free textbook)) err-invalid-price)
+    (asserts! (is-some (map-get? user-purchases { user: tx-sender, textbook-id: textbook-id })) err-unauthorized)
+    (asserts! (and (>= commission-percentage u5) (<= commission-percentage u25)) err-invalid-commission)
+    (asserts! (is-none (map-get? referral-codes { referrer: tx-sender, textbook-id: textbook-id })) err-referral-exists)
+    
+    (map-set referral-codes
+      { referrer: tx-sender, textbook-id: textbook-id }
+      {
+        commission-percentage: commission-percentage,
+        created-at: stacks-block-height,
+        is-active: true
+      }
+    )
+    
+    (map-set referral-sales
+      { referrer: tx-sender, textbook-id: textbook-id }
+      {
+        total-sales: u0,
+        total-commission-earned: u0,
+        successful-referrals: u0
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (purchase-with-referral (textbook-id uint) (referrer principal))
+  (let
+    (
+      (textbook (unwrap! (map-get? textbooks { textbook-id: textbook-id }) err-not-found))
+      (price (get price textbook))
+      (author (get author textbook))
+      (referral-code (unwrap! (map-get? referral-codes { referrer: referrer, textbook-id: textbook-id }) err-not-found))
+      (commission-rate (get commission-percentage referral-code))
+      (platform-fee (/ (* price (var-get platform-fee-percentage)) u100))
+      (referral-commission (/ (* price commission-rate) u100))
+      (author-payment (- (- price platform-fee) referral-commission))
+    )
+    (asserts! (get is-active textbook) err-not-found)
+    (asserts! (not (get is-free textbook)) err-invalid-price)
+    (asserts! (get is-active referral-code) err-not-found)
+    (asserts! (not (is-eq tx-sender referrer)) err-self-referral)
+    (asserts! (is-none (map-get? user-purchases { user: tx-sender, textbook-id: textbook-id })) err-already-exists)
+    
+    (try! (stx-transfer? price tx-sender contract-owner))
+    (try! (stx-transfer? author-payment contract-owner author))
+    (try! (stx-transfer? referral-commission contract-owner referrer))
+    
+    (map-set user-purchases
+      { user: tx-sender, textbook-id: textbook-id }
+      { purchased-at: stacks-block-height, price-paid: price }
+    )
+    
+    (map-set user-referral-purchases
+      { user: tx-sender, textbook-id: textbook-id, referrer: referrer }
+      { purchased-at: stacks-block-height, commission-paid: referral-commission }
+    )
+    
+    (map-set textbooks
+      { textbook-id: textbook-id }
+      (merge textbook {
+        total-downloads: (+ (get total-downloads textbook) u1),
+        total-earnings: (+ (get total-earnings textbook) price)
+      })
+    )
+    
+    (let
+      ((referral-stats (unwrap! (map-get? referral-sales { referrer: referrer, textbook-id: textbook-id }) err-not-found)))
+      (map-set referral-sales
+        { referrer: referrer, textbook-id: textbook-id }
+        {
+          total-sales: (+ (get total-sales referral-stats) price),
+          total-commission-earned: (+ (get total-commission-earned referral-stats) referral-commission),
+          successful-referrals: (+ (get successful-referrals referral-stats) u1)
+        }
+      )
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-referral-code (referrer principal) (textbook-id uint))
+  (map-get? referral-codes { referrer: referrer, textbook-id: textbook-id })
+)
+
+(define-read-only (get-referral-stats (referrer principal) (textbook-id uint))
+  (map-get? referral-sales { referrer: referrer, textbook-id: textbook-id })
+)
+
+(define-read-only (is-active-affiliate (referrer principal) (textbook-id uint))
+  (match (map-get? referral-codes { referrer: referrer, textbook-id: textbook-id })
+    code (get is-active code)
+    false
   )
 )
