@@ -13,6 +13,11 @@
 (define-constant err-invalid-commission (err u114))
 (define-constant err-self-referral (err u115))
 
+(define-constant err-sale-exists (err u116))
+(define-constant err-sale-not-found (err u117))
+(define-constant err-invalid-sale-params (err u118))
+(define-constant err-sale-expired (err u119))
+
 (define-data-var default-referral-commission uint u10)
 
 (define-data-var next-textbook-id uint u1)
@@ -687,5 +692,100 @@
   (match (map-get? referral-codes { referrer: referrer, textbook-id: textbook-id })
     code (get is-active code)
     false
+  )
+)
+
+(define-map flash-sales
+  { textbook-id: uint, sale-id: uint }
+  {
+    discount-percentage: uint,
+    start-block: uint,
+    end-block: uint,
+    max-purchases: uint,
+    current-purchases: uint,
+    is-active: bool,
+    created-by: principal
+  }
+)
+
+(define-map textbook-sale-counter
+  { textbook-id: uint }
+  { next-sale-id: uint }
+)
+
+(define-map price-history
+  { textbook-id: uint, price-change-id: uint }
+  {
+    old-price: uint,
+    new-price: uint,
+    changed-at: uint,
+    changed-by: principal
+  }
+)
+
+(define-public (create-flash-sale (textbook-id uint) (discount-percentage uint) (duration-blocks uint) (max-purchases uint))
+  (let
+    (
+      (textbook (unwrap! (map-get? textbooks { textbook-id: textbook-id }) err-not-found))
+      (counter (default-to { next-sale-id: u1 } (map-get? textbook-sale-counter { textbook-id: textbook-id })))
+      (sale-id (get next-sale-id counter))
+      (start-block stacks-block-height)
+      (end-block (+ start-block duration-blocks))
+    )
+    (asserts! (is-eq tx-sender (get author textbook)) err-unauthorized)
+    (asserts! (not (get is-free textbook)) err-invalid-price)
+    (asserts! (and (>= discount-percentage u5) (<= discount-percentage u75)) err-invalid-sale-params)
+    (asserts! (and (>= duration-blocks u144) (<= duration-blocks u4320)) err-invalid-sale-params)
+    (asserts! (> max-purchases u0) err-invalid-sale-params)
+    
+    (map-set flash-sales
+      { textbook-id: textbook-id, sale-id: sale-id }
+      {
+        discount-percentage: discount-percentage,
+        start-block: start-block,
+        end-block: end-block,
+        max-purchases: max-purchases,
+        current-purchases: u0,
+        is-active: true,
+        created-by: tx-sender
+      }
+    )
+    
+    (map-set textbook-sale-counter
+      { textbook-id: textbook-id }
+      { next-sale-id: (+ sale-id u1) }
+    )
+    
+    (ok sale-id)
+  )
+)
+
+(define-read-only (get-current-price (textbook-id uint))
+  (let
+    (
+      (textbook (unwrap! (map-get? textbooks { textbook-id: textbook-id }) err-not-found))
+      (base-price (get price textbook))
+      (active-sale (get-active-flash-sale textbook-id))
+    )
+    (match active-sale
+      sale (ok (- base-price (/ (* base-price (get discount-percentage sale)) u100)))
+      (ok base-price)
+    )
+  )
+)
+
+(define-read-only (get-active-flash-sale (textbook-id uint))
+  (get-flash-sale-internal textbook-id u1)
+)
+
+(define-private (get-flash-sale-internal (textbook-id uint) (sale-id uint))
+  (match (map-get? flash-sales { textbook-id: textbook-id, sale-id: sale-id })
+    sale (if (and (get is-active sale) 
+                  (>= stacks-block-height (get start-block sale))
+                  (<= stacks-block-height (get end-block sale))
+                  (< (get current-purchases sale) (get max-purchases sale)))
+             (some sale)
+             none)
+    none
   )
 )
